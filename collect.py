@@ -21,6 +21,7 @@ import time
 from urllib.parse import quote, urlencode
 
 from directories import SOURCES, read_directory
+from research_scope import select_skills
 
 ROOT = Path(__file__).resolve().parent
 SEEDS = {
@@ -289,7 +290,8 @@ def header(api, repo, row):
     return {}
 
 
-def scan(api, repo, previous, enrich, progress=None, *, metadata=None, deferred=None, inflight=None):
+def scan(api, repo, previous, enrich, progress=None, *, metadata=None, deferred=None, inflight=None,
+         recommended=(), recheck=False):
     if not REPO.fullmatch(repo):
         raise Unavailable("Invalid repository")
     # Only reuse GitHub's public repository metadata from the current search.
@@ -335,7 +337,8 @@ def scan(api, repo, previous, enrich, progress=None, *, metadata=None, deferred=
     cursor = (progress or {}).get(key, {})
     inspected = cursor.get("inspected", {})
     old = {s["path"]: s for s in previous["skills"]} if previous else {}
-    if same and (not enrich or "todo" in cursor or all(s["description"] or p in inspected for p, s in old.items())):
+    if same and not recheck and "scope" in previous and (
+            not enrich or "todo" in cursor or all(s["description"] or p in inspected for p, s in old.items())):
         if enrich and cursor.get("todo"):
             queue_saved(api, repo, cursor, old, enrich, deferred)
         return {**previous, **result}
@@ -367,6 +370,10 @@ def scan(api, repo, previous, enrich, progress=None, *, metadata=None, deferred=
             else:
                 pending.append((item, row))
         skills.append(item)
+    result["scope"], skills = select_skills(result, skills, recommended)
+    allowed = {s["path"] for s in skills}
+    completed = {p: sha for p, sha in completed.items() if p in allowed}
+    pending = [(item, row) for item, row in pending if item["path"] in allowed]
     # Rotate past unreadable files. Successful reads without front matter are
     # also remembered, until the contents of that SKILL.md actually change.
     after = cursor.get("after", "")
@@ -552,8 +559,6 @@ class Batch:
         self.folder = folder
         folder.mkdir(parents=True, exist_ok=True)
         self.old = load(folder)
-        self.rows = copy.deepcopy(self.old)
-        self.count = sum(len(x["skills"]) for x in self.rows.values())
         self.state_path = folder / "state.json"
         self.state = json.loads(self.state_path.read_bytes()) if self.state_path.exists() else {
             "pending": list(SEEDS), "windows": {}, "turn": 0, "refresh": 0}
@@ -562,6 +567,28 @@ class Batch:
         self.attempts = self.state.setdefault("attempts", {})
         self.progress = self.state.setdefault("enrichment", {})
         self.inflight = self.state.setdefault("inflight", {})
+        self.recommended = self.state.setdefault("recommended", {})
+        self.recheck = self.state.setdefault("recheck", {})
+        # Upgrade pre-filter catalogs even if a repository never changes again.
+        self.migrated = False
+        for key, row in list(self.old.items()):
+            if "scope" in row:
+                continue
+            self.migrated = True
+            row["scope"], row["skills"] = select_skills(row, row["skills"], self.recommended.get(key, ()))
+            paths = {item["path"] for item in row["skills"]}
+            if not paths:
+                del self.old[key]
+                self.empty[key] = row["updatedAt"]
+                self.progress.pop(key, None)
+                self.inflight.pop(key, None)
+                continue
+            cursor = self.progress.get(key, {})
+            for group in ("todo", "inspected"):
+                if group in cursor:
+                    cursor[group] = {p: v for p, v in cursor[group].items() if p in paths}
+        self.rows = copy.deepcopy(self.old)
+        self.count = sum(len(x["skills"]) for x in self.rows.values())
         self.metadata = {}
         self.headers = deque()
         self.visited = set()
@@ -573,7 +600,7 @@ class Batch:
     def save(self, *, partial):
         if not self.rows:
             return
-        if self.rows != self.old:
+        if self.migrated or self.rows != self.old:
             publish(self.folder, self.rows)
         write_status(self.folder, self.rows, self.pending, partial)
         replace(self.state_path, encoded(self.state))
@@ -587,10 +614,20 @@ class Batch:
         pos = self.state.get("source", 0)
         source = SOURCES[pos % len(SOURCES)]
         try:
-            names = read_directory(self.api, source)
+            links = {}
+            names = read_directory(self.api, source, links)
         except (ValueError, Unavailable):
             print(f"Directory {source} unavailable; rotating to the next source.")
         else:
+            for key, paths in links.items():
+                prior = set(self.recommended.get(key, []))
+                updated = prior | {path for path in paths if skill_path(path)}
+                if updated != prior:
+                    self.recommended[key] = sorted(updated)
+                    self.empty.pop(key, None)
+                    if key in self.rows and updated.difference(prior).difference(
+                            s["path"] for s in self.rows[key]["skills"]):
+                        self.recheck[key] = True
             seen = set(self.rows) | set(self.empty) | {r.lower() for r in self.pending}
             added = 0
             for name in names:
@@ -613,7 +650,8 @@ class Batch:
             if key not in self.metadata:
                 self.metadata[key] = self.api.get("repos/" + repo)
             row = scan(self.api, repo, previous, headers, self.progress, metadata=self.metadata[key],
-                       deferred=queued, inflight=self.inflight)
+                       deferred=queued, inflight=self.inflight,
+                       recommended=self.recommended.get(key, ()), recheck=key in self.recheck)
         except (Unavailable, KeyError, TypeError, ValueError):
             self.failed += 1
             self.unavailable.add(key)
@@ -645,6 +683,7 @@ class Batch:
             print("Client snapshot safety limit reached. Retaining prior entries.")
             return
         self.headers.extend(queued)
+        self.recheck.pop(key, None)
         self.count += size - prior_size
         if size:
             self.rows[key] = row

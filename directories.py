@@ -57,7 +57,7 @@ def _candidate(url, row, source):
     return f"{owner}/{name}"
 
 
-def read_directory(api, repo: str) -> list[str]:
+def read_directory(api, repo: str, recommendations=None) -> list[str]:
     """Read one whitelisted directory using the collector's shared API budget."""
     if repo not in SOURCES:
         raise ValueError("Unexpected directory source")
@@ -91,4 +91,14 @@ def read_directory(api, repo: str) -> list[str]:
             name = _candidate(link[2], row, repo)
             if name and name.lower() not in _SKIP:
                 names.setdefault(name.lower(), name)
+                if recommendations is not None:
+                    # A deep link recommends one skill, never a whole subtree.
+                    parts = (_ADDRESS.fullmatch(link[2])["rest"] or "").rstrip("/").split("/")
+                    if len(parts) < 3:
+                        continue
+                    path = "/".join(parts[2:])
+                    if parts[0] == "tree":
+                        path += "/SKILL.md"
+                    if len(path) <= 300:
+                        recommendations.setdefault(name.lower(), set()).add(path)
     return list(names.values())
