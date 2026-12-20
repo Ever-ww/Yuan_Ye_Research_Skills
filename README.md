@@ -11,29 +11,35 @@
 - [state.json](data/state.json) 保存采集游标和待处理的公开仓库，客户端无需下载。
 - 这里不托管第三方技能包、论文或用户笔记。预览和下载来自原作者仓库。第三方技能的许可和使用条件以各自上游说明为准。收录不代表安全背书。
 
-## 自动更新
+## 每小时更新
 
-[GitHub Actions](.github/workflows/sync.yml) 每天在 UTC 18:17（北京时间次日 02:17）安排运行，也可在 Actions 页手动触发。实际运行时间可能有延迟。采集任务使用内置的只读 `GITHUB_TOKEN`。发布任务仅将三个数据文件提交到 main 分支，无变化时不提交。无需在仓库中添加个人密钥。
+[GitHub Actions](.github/workflows/sync.yml) 按 UTC 每小时第 17 分钟调度，也可手动触发。GitHub 忙时可能延迟。采集步骤使用只读 `GITHUB_TOKEN`，发布步骤仅在 main 分支提交三个数据文件。无需额外服务器或个人密钥。
 
-默认每轮最多检查 **300 个仓库**，其中最多约五分之一的名额用于轮询旧仓库，待处理新仓库较少时用空余名额刷新更多旧仓库。采集器轮换 35 组中英文查询，包括科研、文献综述、论文写作、LaTeX、引文、绘图、实验设计、统计分析和面向智能体的技能。每轮最多检索 18 页，跨主题交替取候选，按仓库去重。近期确认不含可用技能的仓库会在有新推送后重新检查。
+- 启动时查询 [GitHub 额度](https://docs.github.com/en/rest/rate-limit/rate-limit)，运行中按响应头下调可用量。常规请求和搜索分别保留总额度的 10%，向上取整。无法确认额度时停止。达到搜索上限后仍可消化已有队列。
+- 使用可用常规请求的约 60% 发现新仓库、25% 补技能名称和简介、15% 复查旧仓库。剩余请求可调剂，正在检查的单个仓库可能跨越分配边界。目录中的名称、简介和路径用于 YY 本地分类及中英文检索。每轮最长 30 分钟，不固定限制仓库个数。
+- 轮换 35 组中英文检索条件，按时间窗翻页，合并重复候选。优先处理科研技能，给排队最久的候选留出名额。已知没有可用技能的仓库在新推送后重新检查。旧仓库未发生变化时跳过重复提交、目录树及已读技能文件。升级前未记录的待查文件需要首次补齐目录树。
+- 保留队列、检索窗口、导航来源、仓库刷新位置、正在检查的提交、逐文件补全进度和失败重试信息。遇到额度保护、正常超时或可处理的停止信号，保存可用结果。运行中约每 90 秒在运行器内保存进度，发布成功后后续任务才可读取。若运行器被强制销毁，下一次从最近一次已发布进度恢复。
+- 清单的 `generatedAt` 表示目录内容更新时间。`checkedAt`、`nextRunAt`、`runStatus` 表示最近一轮时间、下次预计时间及结果。`packages`、`count`、`pending`、`described` 表示仓库数、技能条目数、候选队列长度与非空技能简介数。无内容变更时仅更新状态和清单。
+- 仍遵守 YY 客户端的安全校验。单仓库最多 1,024 项，单份快照最多 25,000 个包和 100,000 项技能，压缩前后分别不超过 96 MiB 和 24 MiB。超出条目容量的候选会延后，已收录仓库继续维护。一个技能包对应一个仓库，跨仓库的同名技能可能重复。
 
-优先核实是否有符合要求的 `SKILL.md`，然后用剩余额度逐仓轮换读取真实的名称与简介。每仓每轮最多读取 10 份，未完成部分留待后续轮询。每轮设置 12 分钟和 930 次请求的本地预算，还会按 GitHub 回报的可用额度提前停止。无令牌时降为最多 48 次请求、6 页搜索和每仓 2 份简介。检查数量不等于新增收录数量。限流、检索可见范围、文件大小及时间窗口都会影响实际结果。已有有效快照时，即使本轮只能推进检索游标或候选队列，也会保留采集进度和上一版目录。
+## 导航来源
 
-新候选优先检查仓库名或主题中明确提到科研及技能的项目，同时为排队最久的候选保留约四分之一的检查名额。未入选的候选保留到后续批次。运行日志分别报告新增技能包、移除的包、没有符合条件的技能文件及暂时不可用的仓库数量。
+除了 GitHub 仓库检索，采集器还会在补充队列时轮流读取以下开源导航的公开 README。只提取符合格式的仓库地址，忽略第三方网站和可执行内容。候选仍需验证公开性、默认分支、提交和 `SKILL.md` 路径。
+
+- [Awesome Research Skills](https://github.com/neverbiasu/awesome-research-skills)
+- [Awesome Academic Research Skills](https://github.com/Jason-Mar1/awesome-academic-research-skills)
+- [Awesome Academic Skills](https://github.com/O0000-code/awesome-academic-skills)
+- [Awesome Paper Research Skills](https://github.com/fengmo11/awesome-paper-research-skills)
+- [Awesome Scientific Skills](https://github.com/InternScience/Awesome-Scientific-Skills)
 
 ## 本地运行
 
-使用 Python 3.10 或更高版本，无需额外依赖。在仓库根目录执行下列命令。第一条只运行离线测试，第二条只检查精选仓库，第三条执行常规采集。
+使用 Python 3.10 或更高版本，无需额外依赖。在仓库根目录执行以下命令。第一条只运行离线测试，第二条在独立目录检查精选仓库，第三条按实际额度运行小时采集。
 
 ```sh
 python -B -m unittest discover -s tests
-python -B collect.py --anonymous --seed-only --limit 6
+python -B collect.py --anonymous --seed-only --limit 6 --data-dir .venv/test-index
 python -B collect.py
 ```
 
-本机匿名采集受 GitHub 匿名额度约束。`--anonymous` 会忽略环境中的 GITHUB_TOKEN。指定 `--data-dir` 可将实验数据与发布目录分开。可通过 `--limit` 指定 1 至 500 的检查上限，仍受请求和时间预算约束。采集器仅从 GitHub 官方 API 获取公开数据，不签出或执行候选仓库代码。
-
-## 参考
-
-参考 [Skills Atlas](https://github.com/devohmycode/skills-atlas) 的离线目录分发方式，使用 GitHub 官方[仓库检索](https://docs.github.com/en/rest/search/search)、[Git 树](https://docs.github.com/en/rest/git/trees)和[临时令牌](https://docs.github.com/en/actions/concepts/security/github_token)。
-精选来源包括 [Academic Research](https://github.com/Imbad0202/academic-research-skills)、[TikZ Scientific Figures](https://github.com/PM-Shawn/tikz-scientific-figures)、[K-Dense Scientific Agent Skills](https://github.com/K-Dense-AI/scientific-agent-skills)、[Orchestra Research AI Research Skills](https://github.com/Orchestra-Research/AI-Research-SKILLs)、[IEEE LaTeX Writer](https://github.com/Listen-Sun/ieee-latex-writer) 和 [LaTeX Paper Writer](https://github.com/xu0106/latex-paper-writer-skill)。
+`--anonymous` 忽略环境中的 GITHUB_TOKEN。可用 `--data-dir` 指定其他目录。可选的 `--limit` 用于本地小批调试，限制本次检查仓库数，线上工作流不传此参数。采集器只请求 GitHub 官方 API，禁止签出或执行候选仓库的代码。

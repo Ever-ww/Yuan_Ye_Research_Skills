@@ -4,6 +4,7 @@ Only api.github.com is contacted. Nothing is checked out, unpacked or executed.
 Requires Python 3.10+, no packages. An optional GITHUB_TOKEN raises API quotas.
 """
 import argparse
+import copy
 from collections import deque
 from datetime import datetime, timezone
 import gzip
@@ -14,9 +15,12 @@ import json
 import os
 from pathlib import Path, PureWindowsPath
 import re
+import signal
 import tempfile
 import time
 from urllib.parse import quote, urlencode
+
+from directories import SOURCES, read_directory
 
 ROOT = Path(__file__).resolve().parent
 SEEDS = {
@@ -79,8 +83,9 @@ TERMS = (
     "文献综述 skill in:name,description,readme",
     "科研绘图 skill in:name,description,readme",
 )
-DEFAULT_LIMIT = 300
-MAX_PAGES = 18
+# Search has a separate quota. Rotate the window for each topic at most
+# once in a pass. There is no fixed repository cap in scheduled runs.
+MAX_PAGES = len(TERMS)
 MAX_EMPTY = 10000
 REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?!\.\.?$|.*\.git$)[A-Za-z0-9_.-]{1,100}")
 SHA = re.compile(r"[a-f0-9]{40}")
@@ -99,28 +104,74 @@ class Pause(Exception):
     """Stop making requests and preserve progress until the next run."""
 
 
+class SearchExhausted(Exception):
+    """The independent search allowance is empty. The queue can still run."""
+
+
+def spendable(limit, remaining):
+    if type(limit) is not int or type(remaining) is not int or not 0 <= remaining <= limit:
+        raise ValueError("Invalid GitHub allowance")
+    return max(0, remaining - (limit + 9) // 10)
+
+
 class GitHub:
     def __init__(self, token):
         self.anonymous = not token
         self.headers = {"User-Agent": "YY-Research-Skills", "Accept-Encoding": "identity"}
         if token:
             self.headers["Authorization"] = "Bearer " + token
-        # Leave headroom for the workflow's checkout, tests and publication.
-        self.remaining = 930 if token else 48
-        self.deadline = time.monotonic() + 12 * 60
+        self.remaining = self.search_remaining = None
+        self.deadline = time.monotonic() + 30 * 60
+        self.stopping = False
+
+    def probe(self):
+        resources = self.get("rate_limit")["resources"]
+        for key, field in (("core", "remaining"), ("search", "search_remaining")):
+            row = resources[key]
+            available = spendable(row["limit"], row["remaining"])
+            prior = getattr(self, field)
+            setattr(self, field, available if prior is None else min(available, prior))
+        print(f"Spendable after reserve: core {self.remaining}, search {self.search_remaining}.", flush=True)
 
     def get(self, path, *, accept="application/vnd.github+json", limit=2 * MIB):
-        if self.remaining <= 0 or time.monotonic() >= self.deadline:
-            raise Pause("Batch budget reached")
-        self.remaining -= 1
+        if self.stopping or time.monotonic() >= self.deadline:
+            raise Pause("Time limit or stop requested")
+        search = path.startswith("search/")
+        if path != "rate_limit":
+            if search and self.search_remaining is not None:
+                if not self.search_remaining:
+                    raise SearchExhausted
+                self.search_remaining -= 1
+            elif self.remaining is not None:
+                if not self.remaining:
+                    raise Pause("API reserve reached")
+                self.remaining -= 1
         connection = http.client.HTTPSConnection("api.github.com", timeout=18)
         try:
             connection.request("GET", "/" + path, headers={**self.headers, "Accept": accept})
             res = connection.getresponse()
             remaining = res.getheader("X-RateLimit-Remaining")
-            if (res.getheader("X-RateLimit-Resource") == "core" and
-                    isinstance(remaining, str) and remaining.isdecimal()):
-                self.remaining = min(self.remaining, max(0, int(remaining) - (5 if self.anonymous else 25)))
+            ceiling = res.getheader("X-RateLimit-Limit")
+            resource = res.getheader("X-RateLimit-Resource")
+            if (resource in ("core", "search") and isinstance(remaining, str) and remaining.isdecimal()
+                    and isinstance(ceiling, str) and ceiling.isdecimal()):
+                field = "remaining" if resource == "core" else "search_remaining"
+                left = spendable(int(ceiling), int(remaining))
+                previous = getattr(self, field)
+                setattr(self, field, left if previous is None else min(left, previous))
+            if res.status == 403 and search and remaining == "0" and not res.getheader("Retry-After"):
+                raise SearchExhausted
+            if (res.status == 403 and path.startswith("repos/") and not res.getheader("Retry-After")
+                    and isinstance(remaining, str) and remaining.isdecimal() and int(remaining) > 0):
+                # A single restricted repository must not continually pause
+                # the entire queue. Unknown 403s, including abuse limits, stop.
+                try:
+                    body = json.loads(res.read(4096))
+                except (ValueError, UnicodeError):
+                    body = {}
+                if isinstance(body, dict) and body.get("message") in (
+                        "Repository access blocked", "Resource not accessible by integration"):
+                    raise Unavailable("Repository not available to this token")
             if res.status in (401, 403, 429):
                 raise Pause(f"GitHub HTTP {res.status}")
             if res.status != 200:  # Do not follow redirects with credentials.
@@ -238,7 +289,7 @@ def header(api, repo, row):
     return {}
 
 
-def scan(api, repo, previous, enrich, progress=None, *, metadata=None, deferred=None):
+def scan(api, repo, previous, enrich, progress=None, *, metadata=None, deferred=None, inflight=None):
     if not REPO.fullmatch(repo):
         raise Unavailable("Invalid repository")
     # Only reuse GitHub's public repository metadata from the current search.
@@ -267,19 +318,26 @@ def scan(api, repo, previous, enrich, progress=None, *, metadata=None, deferred=
                   license=clean(license_info.get("spdx_id"), 64))
     if result["license"] in ("NOASSERTION", "OTHER"):
         result["license"] = ""
+    saved = (inflight or {}).get(repo.lower(), {})
     if previous and previous["updatedAt"] == pushed and previous["branch"] == branch:
         rev = previous["commit"]
+    elif saved.get("pushed") == pushed and saved.get("branch") == branch:
+        rev = saved["commit"]
     else:
         rev = api.get(f"repos/{repo}/commits/{quote(branch, safe='')}",
                       accept="application/vnd.github.sha", limit=128).decode("ascii", "replace").strip()
     if not SHA.fullmatch(rev):
         raise Unavailable("Invalid revision")
+    if inflight is not None:
+        inflight[repo.lower()] = dict(commit=rev, pushed=pushed, branch=branch)
     same = previous and previous["commit"] == rev
     key = repo.lower()
     cursor = (progress or {}).get(key, {})
     inspected = cursor.get("inspected", {})
     old = {s["path"]: s for s in previous["skills"]} if previous else {}
-    if same and (not enrich or all(s["description"] or p in inspected for p, s in old.items())):
+    if same and (not enrich or "todo" in cursor or all(s["description"] or p in inspected for p, s in old.items())):
+        if enrich and cursor.get("todo"):
+            queue_saved(api, repo, cursor, old, enrich, deferred)
         return {**previous, **result}
     data = api.get(f"repos/{repo}/git/trees/{rev}?recursive=1", limit=9 * MIB)
     if data.get("truncated") is not False or not isinstance(data.get("tree"), list):
@@ -314,30 +372,45 @@ def scan(api, repo, previous, enrich, progress=None, *, metadata=None, deferred=
     after = cursor.get("after", "")
     if after:
         pending.sort(key=lambda pair: (pair[0]["path"] <= after, pair[0]["path"]))
-    cursor = {"inspected": completed, "after": after}
+    cursor = {"inspected": completed, "after": after,
+              "todo": {r["path"]: [r["sha"], r["size"]] for _, r in pending}}
     if progress is not None:
         if skills:
             progress[key] = cursor
         else:
             progress.pop(key, None)
     if pending and enrich:
-        tasks = deque(pending[:enrich])
-        if deferred is not None:
-            deferred.append((repo, cursor, tasks))
-        else:
-            while tasks:
-                enrich_one(api, repo, cursor, tasks.popleft())
+        schedule_headers(api, repo, cursor, pending, enrich, deferred)
     return dict(result, commit=rev, skills=sorted(skills, key=lambda s: s["path"]))
+
+
+def queue_saved(api, repo, cursor, items, enrich, deferred):
+    tasks = [(items[p], dict(path=p, sha=sha, size=size))
+             for p, (sha, size) in cursor.get("todo", {}).items()
+             if p in items and SHA.fullmatch(sha) and type(size) is int and 0 < size <= 128 * 1024]
+    if tasks:
+        tasks.sort(key=lambda t: (t[0]["path"] <= cursor.get("after", ""), t[0]["path"]))
+        schedule_headers(api, repo, cursor, tasks, enrich, deferred)
+
+
+def schedule_headers(api, repo, cursor, pending, enrich, deferred):
+    tasks = deque(pending[:enrich])
+    if deferred is not None:
+        deferred.append((repo, cursor, tasks))
+    else:
+        while tasks:
+            enrich_one(api, repo, cursor, tasks.popleft())
 
 
 def enrich_one(api, repo, cursor, pair):
     item, row = pair
-    cursor["after"] = item["path"]
     try:
         item.update(header(api, repo, row))
         cursor["inspected"][item["path"]] = row["sha"]
+        cursor.get("todo", {}).pop(item["path"], None)
     except Unavailable:
         pass
+    cursor["after"] = item["path"]
 
 
 def encoded(value):
@@ -395,7 +468,9 @@ def discover(api, state, old, limit):
     metadata = {}
     batches = []
     target = limit + min(limit // 2, 150)
-    page_budget = 6 if getattr(api, "anonymous", False) else MAX_PAGES
+    page_budget = getattr(api, "search_remaining", None)
+    if page_budget is None:
+        page_budget = MAX_PAGES
     try:
         for _ in range(min(len(TERMS), page_budget)):
             if len(pending) + sum(map(len, batches)) >= target:
@@ -403,6 +478,8 @@ def discover(api, state, old, limit):
             term = TERMS[state["turn"] % len(TERMS)]
             try:
                 names, cursor = page(api, term, state["windows"].get(term), metadata)
+            except SearchExhausted:
+                break
             except Unavailable:
                 print("Skipped unavailable search page.")
             else:
@@ -451,108 +528,295 @@ def candidate_batch(pending, metadata, count):
     return batch
 
 
-def collect(api, folder, limit, seed_only=False, *, allow_checkpoint=False):
-    folder.mkdir(parents=True, exist_ok=True)
-    old = load(folder)
-    repos = old.copy()
-    state_path = folder / "state.json"
-    state = json.loads(state_path.read_bytes()) if state_path.exists() else {
-        "pending": list(SEEDS), "windows": {}, "turn": 0, "refresh": 0}
-    before = encoded(state)
-    pending = state["pending"]
-    attempts = state.setdefault("attempts", {})
-    progress = state.setdefault("enrichment", {})
-    empty = state.setdefault("empty", {})
-    metadata = {}
-    paused = False
-    if seed_only:
-        candidates = list(SEEDS)[:limit]
-    else:
-        current = [old[k]["repo"] for k in sorted(old)]
-        pending[:] = [name for name in pending if name.lower() not in old]
-        if len(pending) < limit:
-            try:
-                metadata = discover(api, state, old, limit)
-            except Pause as exc:
-                print(exc)
-                paused = True
-        # At least 80% of slots are available for discovery. Use any spare
-        # slots for existing sources and advance the cursor only when checked.
-        new_count = min(len(pending), limit - min(len(current), limit // 5))
-        start = state["refresh"] % max(1, len(current))
-        size = min(len(current), limit - new_count)
-        candidates = candidate_batch(pending, metadata, new_count) + (current + current)[start:start + size]
+def next_run(stamp):
+    scheduled = int(stamp) // 3600 * 3600 + 17 * 60
+    return utc(scheduled if scheduled > stamp else scheduled + 3600)
 
-    checked = failures = no_skills = 0
-    descriptions = deque()
-    for repo in candidates:
-        if paused:
-            break
-        key = repo.lower()
+
+def write_status(folder, rows, pending, partial):
+    """A heartbeat can advance while the content-addressed catalog stays unchanged."""
+    manifest = folder / "manifest.json"
+    info = json.loads(manifest.read_bytes())
+    stamp = time.time()
+    described = sum(bool(s.get("description")) for r in rows.values() for s in r["skills"])
+    info.update(packages=len(rows), pending=len(pending), described=described, checkedAt=utc(stamp),
+                nextRunAt=next_run(stamp), runStatus="partial" if partial else "ok")
+    replace(manifest, encoded(info))
+
+
+class Batch:
+    """Run discovery, enrichment and refresh against one durable frontier."""
+
+    def __init__(self, api, folder):
+        self.api = api
+        self.folder = folder
+        folder.mkdir(parents=True, exist_ok=True)
+        self.old = load(folder)
+        self.rows = copy.deepcopy(self.old)
+        self.count = sum(len(x["skills"]) for x in self.rows.values())
+        self.state_path = folder / "state.json"
+        self.state = json.loads(self.state_path.read_bytes()) if self.state_path.exists() else {
+            "pending": list(SEEDS), "windows": {}, "turn": 0, "refresh": 0}
+        self.pending = self.state["pending"]
+        self.empty = self.state.setdefault("empty", {})
+        self.attempts = self.state.setdefault("attempts", {})
+        self.progress = self.state.setdefault("enrichment", {})
+        self.inflight = self.state.setdefault("inflight", {})
+        self.metadata = {}
+        self.headers = deque()
+        self.visited = set()
+        self.unavailable = set()
+        self.partial = False
+        self.checked = self.failed = self.missing = self.inspected = 0
+        self.next_checkpoint = time.monotonic() + 90
+
+    def save(self, *, partial):
+        if not self.rows:
+            return
+        if self.rows != self.old:
+            publish(self.folder, self.rows)
+        write_status(self.folder, self.rows, self.pending, partial)
+        replace(self.state_path, encoded(self.state))
+
+    def checkpoint(self):
+        if time.monotonic() >= self.next_checkpoint:
+            self.save(partial=True)
+            self.next_checkpoint = time.monotonic() + 90
+
+    def navigation(self):
+        pos = self.state.get("source", 0)
+        source = SOURCES[pos % len(SOURCES)]
         try:
-            budget = 2 if getattr(api, "anonymous", False) else 10
-            row = scan(api, repo, old.get(key), 0 if seed_only else budget, progress,
-                       metadata=metadata.get(key), deferred=descriptions)
-        except Pause as exc:
-            print(exc)
-            paused = True
-            break
-        except (Unavailable, KeyError, TypeError, ValueError):
-            failures += 1
-            if repo in pending and not seed_only:
-                pending.remove(repo)
-                tries = attempts.pop(key, 0) + 1
-                if tries < 3:
-                    attempts[key] = tries
-                    pending.append(repo)
+            names = read_directory(self.api, source)
+        except (ValueError, Unavailable):
+            print(f"Directory {source} unavailable; rotating to the next source.")
         else:
-            if row["skills"]:
-                repos[key] = row
-                empty.pop(key, None)
-            else:
-                repos.pop(key, None)
-                empty[key] = row["updatedAt"]
-                no_skills += 1
-            checked += 1
-            attempts.pop(key, None)
-            pending[:] = [name for name in pending if name.lower() != key]
-        if not seed_only and key in old:
-            state["refresh"] += 1
+            seen = set(self.rows) | set(self.empty) | {r.lower() for r in self.pending}
+            added = 0
+            for name in names:
+                key = name.lower()
+                if REPO.fullmatch(name) and key not in seen:
+                    self.pending.append(name)
+                    seen.add(key)
+                    added += 1
+            print(f"Directory {source}: {len(names)} links, {added} new candidates.")
+        self.state["source"] = (pos + 1) % len(SOURCES)
 
-    # Finish the inventory first. With the remaining budget, read one header
-    # per repository per pass, resuming unfinished work on future refreshes.
-    inspected = 0
-    while descriptions and not paused:
-        repo, cursor, tasks = descriptions.popleft()
+    def inspect(self, repo, *, headers=0, manual=False):
+        key = repo.lower()
+        previous = self.rows.get(key)
+        previous_cursor = self.progress.get(key)
+        queued = deque()
+        if not REPO.fullmatch(repo):
+            raise ValueError("Invalid queued repository")
         try:
-            enrich_one(api, repo, cursor, tasks.popleft())
-        except Pause as exc:
-            print(exc)
-            break
-        inspected += 1
-        if tasks:
-            descriptions.append((repo, cursor, tasks))
-    if len(empty) > MAX_EMPTY:
-        state["empty"] = dict(sorted(empty.items(), key=lambda pair: pair[1])[-MAX_EMPTY:])
+            if key not in self.metadata:
+                self.metadata[key] = self.api.get("repos/" + repo)
+            row = scan(self.api, repo, previous, headers, self.progress, metadata=self.metadata[key],
+                       deferred=queued, inflight=self.inflight)
+        except (Unavailable, KeyError, TypeError, ValueError):
+            self.failed += 1
+            self.unavailable.add(key)
+            if not manual and repo in self.pending:
+                self.pending.remove(repo)
+                tries = self.attempts.pop(key, 0) + 1
+                if tries < 3:
+                    self.attempts[key] = tries
+                    self.pending.append(repo)
+            self.inflight.pop(key, None)
+            self.visited.add(key)
+            return
+        prior_size = len(previous["skills"]) if previous else 0
+        size = len(row["skills"])
+        if (self.count + size - prior_size > MAX_SKILLS or
+                (not previous and size and len(self.rows) >= 25_000)):
+            # YY rejects an oversized snapshot as a whole. Retain this source
+            # in the queue instead of publishing something no client can open.
+            if previous_cursor is None:
+                self.progress.pop(key, None)
+            else:
+                self.progress[key] = previous_cursor
+            if repo in self.pending:
+                self.pending.remove(repo)
+                self.pending.append(repo)
+            self.visited.add(key)
+            self.unavailable.add(key)
+            self.partial = True
+            print("Client snapshot safety limit reached. Retaining prior entries.")
+            return
+        self.headers.extend(queued)
+        self.count += size - prior_size
+        if size:
+            self.rows[key] = row
+            self.empty.pop(key, None)
+        else:
+            self.rows.pop(key, None)
+            self.empty[key] = row["updatedAt"]
+            self.missing += 1
+        self.checked += 1
+        self.attempts.pop(key, None)
+        self.inflight.pop(key, None)
+        if repo in self.pending:
+            self.pending.remove(repo)
+        self.visited.add(key)
+        self.checkpoint()
 
-    print(f"Checked {checked} repositories, {failures} unavailable, "
-          f"{len(repos)} indexed, {sum(len(r['skills']) for r in repos.values())} skills.")
-    print(f"Added {len(repos.keys() - old.keys())} packages, removed {len(old.keys() - repos.keys())}, "
-          f"{no_skills} repositories without eligible skills.")
-    print(f"Inspected {inspected} skill headers, {len(pending)} repositories pending.")
-    if not checked or not repos:
-        # Do not replace the last good catalog on failure. A workflow with
-        # a valid previous catalog may still publish a queue-only checkpoint.
-        if not seed_only and before != encoded(state):
-            replace(state_path, encoded(state))
-            if allow_checkpoint and old:
+    def read_headers(self, floor=None):
+        # Rotate repositories instead of consuming all the allowance on the
+        # first large package. A Pause leaves the unprocessed blob in todo.
+        while self.headers and (floor is None or self.api.remaining > floor):
+            repo, cursor, tasks = self.headers.popleft()
+            enrich_one(self.api, repo, cursor, tasks.popleft())
+            self.inspected += 1
+            if tasks:
+                self.headers.append((repo, cursor, tasks))
+            self.checkpoint()
+
+    def refresh_order(self):
+        keys = sorted(self.old)
+        after = self.state.get("refreshAfter")
+        if not after:
+            start = self.state["refresh"] % max(len(keys), 1)
+        else:
+            start = next((i for i, key in enumerate(keys) if key > after), 0)
+        return keys[start:] + keys[:start]
+
+    def check_existing(self, key, **options):
+        self.inspect(self.old[key]["repo"], **options)
+        self.state["refresh"] += 1
+        self.state["refreshAfter"] = key
+
+    def bounded(self, limit, seed_only):
+        """An explicit local --limit is for diagnostics and reproducible tests."""
+        if seed_only:
+            for name in list(SEEDS)[:limit]:
+                self.inspect(name, manual=True)
+            return
+        if len(self.pending) < limit:
+            self.metadata = discover(self.api, self.state, self.old, limit)
+        existing = self.refresh_order()
+        size = min(len(self.pending), limit - min(len(existing), limit // 5))
+        budget = 2 if getattr(self.api, "anonymous", False) else 10
+        for repo in candidate_batch(self.pending, self.metadata, size):
+            self.inspect(repo, headers=budget)
+        for key in existing[:limit - size]:
+            self.check_existing(key, headers=budget)
+        self.read_headers()
+
+    def discover_new(self, floor):
+        available = self.api.remaining - floor
+        if available <= 0 or self.full():
+            return
+        target = max(1, available // 2)
+        # Enqueue the rotating directory before filling the rest of the queue
+        # with search pages so its links have a fair turn in this very run.
+        if len(self.pending) <= 2 * target:
+            self.navigation()
+        if len(self.pending) < target:
+            self.metadata.update(discover(self.api, self.state, self.rows, target))
+        # One queue pass can contain any number of repositories. Stop on
+        # actual calls, not an estimated number of successful repositories.
+        order = candidate_batch(self.pending, self.metadata, len(self.pending))
+        for repo in order:
+            if self.api.remaining <= floor or self.full():
+                break
+            if repo.lower() not in self.visited:
+                self.inspect(repo)
+
+    def full(self):
+        if self.count >= MAX_SKILLS or len(self.rows) >= 25_000:
+            self.partial = True
+            return True
+        return False
+
+    def enrich(self, floor):
+        keys = sorted(self.rows)
+        marker = self.state.get("enrichAfter", "")
+        keys = [k for k in keys if k > marker] + [k for k in keys if k <= marker]
+        # A rotating slice per repository amortizes the public revision check.
+        # Bootstrap pre-upgrade rows by reading their tree once. Later passes
+        # resume directly from the recorded, verified blob ids.
+        for key in keys:
+            if self.api.remaining <= floor:
+                return
+            row = self.rows[key]
+            cursor = self.progress.get(key, {})
+            if not cursor.get("todo") and ("todo" in cursor or all(
+                    s["description"] or s["path"] in cursor.get("inspected", {}) for s in row["skills"])):
+                continue
+            if key in self.unavailable:
+                continue
+            repo = row["repo"]
+            if key in self.visited:
+                queue_saved(self.api, repo, cursor, {s["path"]: s for s in row["skills"]},
+                            8, self.headers)
+            else:
+                self.inspect(repo, headers=8)
+            self.read_headers(floor)
+            self.state["enrichAfter"] = key
+
+    def hourly(self):
+        api = self.api
+        start = api.remaining
+        if start <= 0:
+            raise Pause("No requests available above the reserve")
+        refresh = start * 15 // 100
+        fill = start * 25 // 100
+        self.discover_new(refresh + fill)
+        after_new = api.remaining
+        self.enrich(max(refresh, after_new - fill))
+        after_fill = api.remaining
+        for key in self.refresh_order():
+            if api.remaining <= max(0, after_fill - refresh):
+                break
+            if key not in self.visited:
+                self.check_existing(key)
+        print(f"Core usage: discovery {start - after_new}, descriptions {after_new - after_fill}, "
+              f"refresh {after_fill - api.remaining}; spare {api.remaining}.", flush=True)
+        # Spend idle shares only after all three phases have had an opportunity.
+        if api.remaining and self.pending:
+            for repo in candidate_batch(self.pending, self.metadata, len(self.pending)):
+                if api.remaining <= 0 or self.full():
+                    break
+                if repo.lower() not in self.visited:
+                    self.inspect(repo)
+        if api.remaining:
+            self.read_headers(0)
+            self.enrich(0)
+
+
+def collect(api, folder, limit=None, seed_only=False, *, allow_checkpoint=False):
+    batch = Batch(api, folder)
+    before = encoded(batch.state)
+    if not seed_only:
+        batch.pending[:] = [r for r in batch.pending if r.lower() not in batch.old]
+    try:
+        if seed_only or limit is not None:
+            batch.bounded(limit or len(SEEDS), seed_only)
+        else:
+            batch.hourly()
+    except Pause as exc:
+        batch.partial = True
+        print(exc)
+    if len(batch.empty) > MAX_EMPTY:
+        batch.state["empty"] = dict(sorted(batch.empty.items(), key=lambda item: item[1])[-MAX_EMPTY:])
+    print(f"Checked {batch.checked} repositories, {batch.failed} unavailable, "
+          f"{len(batch.rows)} indexed, {batch.count} skills.")
+    print(f"Added {len(batch.rows.keys() - batch.old.keys())} packages, "
+          f"removed {len(batch.old.keys() - batch.rows.keys())}, "
+          f"{batch.missing} repositories without eligible skills.")
+    print(f"Inspected {batch.inspected} skill headers, {len(batch.pending)} repositories pending.")
+    if not batch.checked or not batch.rows:
+        if not seed_only:
+            if before != encoded(batch.state) and batch.rows:
+                replace(batch.state_path, encoded(batch.state))
+            if allow_checkpoint and batch.rows:
+                batch.save(partial=True)
                 print("Saved discovery progress. Keeping previous snapshot.")
                 return 0
         print("No usable update. Keeping previous snapshot.")
         return 1
-    if repos != old:
-        publish(folder, repos)
-    replace(state_path, encoded(state))
+    batch.save(partial=batch.partial)
     return 0
 
 
@@ -561,15 +825,28 @@ def main():
     parser.add_argument("--data-dir", default=ROOT / "data", type=Path)
     parser.add_argument("--anonymous", action="store_true", help="Ignore GITHUB_TOKEN")
     parser.add_argument("--seed-only", action="store_true", help="Only inspect the curated public repositories")
-    parser.add_argument("--limit", type=int, default=DEFAULT_LIMIT, choices=range(1, 501), metavar="1..500",
-                        help="Maximum repositories checked per batch (default: %(default)s, subject to API budget)")
+    parser.add_argument("--limit", type=int, help="Optional local diagnostic cap. Default: follow live API budgets.")
     args = parser.parse_args()
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be positive")
+    api = GitHub(None if args.anonymous else os.environ.get("GITHUB_TOKEN"))
+
+    def stop(*_):
+        api.stopping = True
+
+    previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
-        api = GitHub(None if args.anonymous else os.environ.get("GITHUB_TOKEN"))
+        api.probe()
         return collect(api, args.data_dir, args.limit, args.seed_only, allow_checkpoint=True)
+    except (Unavailable, Pause):
+        print("Cannot verify GitHub allowance. Leaving catalog intact.")
+        return 1
     except (OSError, EOFError, ValueError, KeyError, TypeError, RecursionError):
         print("Catalog or local state invalid. Refusing to publish.")
         return 1
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 if __name__ == "__main__":

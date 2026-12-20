@@ -21,6 +21,9 @@ def repo(name):
 
 
 class Service:
+    def probe(self):
+        pass
+
     def __init__(self):
         self.calls = []
         self.names = ["example/tools", "example/writing"]
@@ -78,7 +81,11 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(set(c.load(self.folder)), {name.lower() for name in c.SEEDS})
         files = self.files()
         manifest = json.loads(files["manifest.json"])
-        self.assertEqual(set(manifest), {"schema", "generatedAt", "sha256", "bytes", "count"})
+        self.assertEqual(set(manifest), {"schema", "generatedAt", "sha256", "bytes", "count",
+                                         "packages", "pending", "described", "checkedAt", "nextRunAt", "runStatus"})
+        self.assertEqual(manifest["packages"], 6)
+        self.assertEqual(manifest["pending"], 0)
+        self.assertEqual(manifest["runStatus"], "ok")
         self.assertEqual(manifest["count"], 12)
         self.assertEqual(manifest["bytes"], len(files["catalog.json.gz"]))
         self.assertEqual(manifest["sha256"], hashlib.sha256(files["catalog.json.gz"]).hexdigest())

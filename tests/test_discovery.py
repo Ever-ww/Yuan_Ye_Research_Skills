@@ -52,7 +52,7 @@ class Discovery(unittest.TestCase):
             self.assertTrue(c.skill_path(boundary))
             self.assertFalse(c.skill_path(boundary.replace("/SKILL.md", "a/SKILL.md")))
 
-    def test_upgrade_progress_and_real_default_limit_under_request_budget(self):
+    def test_upgrade_progress_and_explicit_diagnostic_limit_under_request_budget(self):
         # Model a deployed v1 queue. Old candidates are freshly checked. New
         # search hits may reuse the API's in-memory public metadata.
         old_pending = [f"existing/paper-{i}" for i in range(107)]
@@ -60,7 +60,7 @@ class Discovery(unittest.TestCase):
         (self.folder / "state.json").write_bytes(c.encoded(state))
         api = Many()
         with patch.object(c, "GitHub", return_value=api), patch.object(
-                sys, "argv", ["collect.py", "--data-dir", str(self.folder)]):
+                sys, "argv", ["collect.py", "--limit", "300", "--data-dir", str(self.folder)]):
             self.assertEqual(c.main(), 0)
         rows = c.load(self.folder)
         self.assertEqual(len(rows), 300)
