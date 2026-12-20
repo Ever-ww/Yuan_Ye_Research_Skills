@@ -1,0 +1,445 @@
+"""Build a portable, metadata-only catalog of publicly visible research skills.
+
+Only api.github.com is contacted. Nothing is checked out, unpacked or executed.
+Requires Python 3.10+, no packages. An optional GITHUB_TOKEN raises API quotas.
+"""
+import argparse
+from datetime import datetime, timezone
+import gzip
+import hashlib
+import http.client
+import io
+import json
+import os
+from pathlib import Path, PureWindowsPath
+import re
+import tempfile
+import time
+from urllib.parse import quote, urlencode
+
+ROOT = Path(__file__).resolve().parent
+SEEDS = {
+    "Imbad0202/academic-research-skills": {
+        "academic-pipeline/SKILL.md": ("Academic Research", "从文献调研到论文撰写与同行评审。"),
+    },
+    "PM-Shawn/tikz-scientific-figures": {
+        "SKILL.md": ("TikZ Scientific Figures", "用 TikZ 和 PGFPlots 绘制可编辑的论文图表。"),
+    },
+    "K-Dense-AI/scientific-agent-skills": {
+        "skills/scientific-writing/SKILL.md": ("Scientific Writing", "优化论文结构、学术表达与引文格式。"),
+        "skills/scientific-visualization/SKILL.md": ("Scientific Visualization", "用 Python 绘制科研图表。"),
+    },
+    "Orchestra-Research/AI-Research-SKILLs": {
+        "20-ml-paper-writing/ml-paper-writing/SKILL.md": ("ML Paper Writing", "撰写机器学习论文，整理实验与结果。"),
+    },
+    "Listen-Sun/ieee-latex-writer": {
+        "SKILL.md": ("IEEE LaTeX 论文写作", "按 IEEE 模板排版，检查引用与格式。"),
+    },
+    "xu0106/latex-paper-writer-skill": {
+        "latex-paper-writer/SKILL.md": ("LaTeX 模板写作", "沿用论文模板撰写章节，将 Markdown 草稿转为 LaTeX。"),
+    },
+}
+TERMS = (
+    "topic:research skill in:name,description,readme",
+    "topic:academic skill in:name,description,readme",
+    "topic:science skill in:name,description,readme",
+    "academic skill in:name,description",
+    "scientific skill in:name,description",
+)
+REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?!\.\.?$|.*\.git$)[A-Za-z0-9_.-]{1,100}")
+SHA = re.compile(r"[a-f0-9]{40}")
+MIB = 1024 * 1024
+MAX_COMPRESSED = 24 * MIB
+MAX_RAW = 96 * MIB
+MAX_SKILLS = 100_000
+PER_PAGE = 50
+
+
+class Unavailable(Exception):
+    """One repository or page is unreadable. Keep the previous version."""
+
+
+class Pause(Exception):
+    """Stop making requests and preserve progress until the next run."""
+
+
+class GitHub:
+    def __init__(self, token):
+        self.anonymous = not token
+        self.headers = {"User-Agent": "YY-Research-Skills", "Accept-Encoding": "identity"}
+        if token:
+            self.headers["Authorization"] = "Bearer " + token
+        self.remaining = 700 if token else 48
+        self.deadline = time.monotonic() + 12 * 60
+
+    def get(self, path, *, accept="application/vnd.github+json", limit=2 * MIB):
+        if self.remaining <= 0 or time.monotonic() >= self.deadline:
+            raise Pause("Batch budget reached")
+        self.remaining -= 1
+        connection = http.client.HTTPSConnection("api.github.com", timeout=18)
+        try:
+            connection.request("GET", "/" + path, headers={**self.headers, "Accept": accept})
+            res = connection.getresponse()
+            if res.status in (401, 403, 429):
+                raise Pause(f"GitHub HTTP {res.status}")
+            if res.status != 200:  # Do not follow redirects with credentials.
+                raise Unavailable(f"GitHub HTTP {res.status}")
+            payload = res.read(limit + 1)
+            if len(payload) > limit:
+                raise Unavailable("Response too large")
+            if accept == "application/vnd.github+json":
+                data = json.loads(payload)
+                if not isinstance(data, dict):
+                    raise Unavailable("Invalid API response")
+                return data
+            return payload
+        except (OSError, http.client.HTTPException, ValueError, RecursionError):
+            raise Unavailable("Request failed") from None
+        finally:
+            connection.close()
+
+
+def utc(timestamp=None):
+    dt = datetime.fromtimestamp(time.time() if timestamp is None else timestamp, timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def public(row):
+    return (isinstance(row, dict) and row.get("private") is False
+            and row.get("visibility", "public") == "public"
+            and isinstance(row.get("full_name"), str) and REPO.fullmatch(row["full_name"]))
+
+
+def page(api, term, cursor):
+    """Store a stack of creation-date windows to stay within GitHub's 1,000 result cap."""
+    windows = list(cursor) if cursor else [[1167609600, int(time.time()), 1]]
+    low, high, number = windows.pop()
+    params = urlencode({"q": f"{term} is:public created:{utc(low)}..{utc(high)}",
+                        "sort": "stars", "page": number, "per_page": PER_PAGE})
+    data = api.get("search/repositories?" + params)
+    total, items = data.get("total_count"), data.get("items")
+    if type(total) is not int or not isinstance(items, list) or len(items) > PER_PAGE:
+        raise Unavailable("Invalid search page")
+    if total > 1000 or data.get("incomplete_results"):
+        if low < high:
+            mid = (low + high) // 2
+            windows.extend([[low, mid, 1], [mid + 1, high, 1]])
+            if cursor:
+                return [], windows
+        else:
+            print("Search window incomplete at one-second precision.")
+    elif number * PER_PAGE < total:
+        windows.append([low, high, number + 1])
+    return [row["full_name"] for row in items if public(row)], windows
+
+
+def skill_path(path):
+    """Mirror YY's Windows-safe source_path policy, including known skill containers."""
+    if not isinstance(path, str) or len(path) > 300 or re.search(r'[\\:*?"<>|]', path):
+        return False
+    parts = path.split("/")
+    if parts[-1] != "SKILL.md":
+        return False
+    for i, name in enumerate(parts[:-1]):
+        if name in (".claude", ".agents", ".codex", ".github") and parts[i + 1] == "skills":
+            continue
+        stem = name.split(".", 1)[0].rstrip().casefold()
+        if (not name or not name.isprintable() or name.startswith(".") or name.endswith((" ", "."))
+                or stem in ("conin$", "conout$") or PureWindowsPath(stem).is_reserved()):
+            return False
+    return True
+
+
+def clean(value, size=400):
+    if not isinstance(value, str):
+        return ""
+    return " ".join("".join(c if c.isprintable() else " " for c in value).split())[:size]
+
+
+def header(api, repo, row):
+    """Only two scalar fields, no YAML evaluation or document body in the index."""
+    raw = api.get(f"repos/{repo}/git/blobs/{row['sha']}",
+                  accept="application/vnd.github.raw+json", limit=row["size"])
+    if len(raw) != row["size"] or hashlib.sha1(f"blob {len(raw)}\0".encode() + raw).hexdigest() != row["sha"]:
+        raise Unavailable("Unexpected blob")
+    lines = raw[:8192].decode("utf-8-sig", "replace").splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}
+    info = {}
+    for i, line in enumerate(lines[1:], 1):
+        if line.strip() == "---":
+            return info
+        key, _, value = line.partition(":")
+        if key in ("name", "description"):
+            if key == "description" and re.fullmatch(r"[>|][+-]?", value.strip()):
+                # YAML folded/literal strings are common in skill metadata.
+                # Only collect indented text, never evaluate YAML tags.
+                parts = []
+                for extra in lines[i + 1:]:
+                    if extra and not extra[0].isspace():
+                        break
+                    parts.append(extra.strip())
+                value = " ".join(parts)
+            if value.strip().startswith(("[", "{", "!", "*", "&")):
+                continue
+            text = clean(value.strip(" \t'\"|>-"), 120 if key == "name" else 400)
+            if text:
+                info[key] = text
+    return {}
+
+
+def scan(api, repo, previous, enrich, progress=None):
+    if not REPO.fullmatch(repo):
+        raise Unavailable("Invalid repository")
+    meta = api.get("repos/" + repo)
+    if not public(meta) or meta["full_name"].lower() != repo.lower():
+        raise Unavailable("Not a public repository")
+    branch = meta.get("default_branch")
+    pushed = meta.get("pushed_at")
+    if (not isinstance(branch, str) or not branch.strip() or len(branch) > 120 or not branch.isprintable()
+            or branch in (".", "..") or not isinstance(pushed, str)
+            or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", pushed)):
+        raise Unavailable("Invalid repository metadata")
+    datetime.strptime(pushed, "%Y-%m-%dT%H:%M:%SZ")
+    for key in ("stargazers_count", "forks_count"):
+        if type(meta.get(key)) is not int or not 0 <= meta[key] < 2**31:
+            raise Unavailable("Invalid repository counters")
+    license_info = meta.get("license") or {}
+    if not isinstance(license_info, dict) or not isinstance(meta.get("topics", []), list):
+        raise Unavailable("Invalid repository metadata")
+    result = dict(repo=meta["full_name"], branch=branch, updatedAt=pushed,
+                  stars=meta["stargazers_count"], forks=meta["forks_count"],
+                  archived=bool(meta.get("archived")), description=clean(meta.get("description")),
+                  topics=[t for t in meta.get("topics", []) if isinstance(t, str)
+                          and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,49}", t)][:20],
+                  license=clean(license_info.get("spdx_id"), 64))
+    if result["license"] in ("NOASSERTION", "OTHER"):
+        result["license"] = ""
+    if previous and previous["updatedAt"] == pushed and previous["branch"] == branch:
+        rev = previous["commit"]
+    else:
+        rev = api.get(f"repos/{repo}/commits/{quote(branch, safe='')}",
+                      accept="application/vnd.github.sha", limit=128).decode("ascii", "replace").strip()
+    if not SHA.fullmatch(rev):
+        raise Unavailable("Invalid revision")
+    same = previous and previous["commit"] == rev
+    key = repo.lower()
+    cursor = (progress or {}).get(key, {})
+    inspected = cursor.get("inspected", {})
+    old = {s["path"]: s for s in previous["skills"]} if previous else {}
+    if same and (not enrich or all(s["description"] or p in inspected for p, s in old.items())):
+        return {**previous, **result}
+    data = api.get(f"repos/{repo}/git/trees/{rev}?recursive=1", limit=9 * MIB)
+    if data.get("truncated") is not False or not isinstance(data.get("tree"), list):
+        raise Unavailable("Incomplete tree")
+    skills = []
+    completed = {}
+    pending = []
+    seen = set()
+    hints = SEEDS.get(repo, {})
+    for row in data["tree"]:
+        path = row["path"]
+        if (row.get("type") != "blob" or row.get("mode") not in ("100644", "100755")
+                or not skill_path(path) or not SHA.fullmatch(row["sha"]) or not 0 < row["size"] <= 128 * 1024):
+            continue
+        if path.casefold() in seen or len(skills) >= 1024:
+            raise Unavailable("Ambiguous or oversized tree")
+        seen.add(path.casefold())
+        parts = path.split("/")
+        name = parts[-2] if len(parts) > 1 else repo.split("/")[1]
+        name, description = hints.get(path, (name, ""))
+        item = dict(path=path, name=clean(name, 120), description=description)
+        if not description:
+            # Carry learned metadata across commits only for unchanged blobs.
+            if path in old and (inspected.get(path) == row["sha"] or (same and old[path]["description"])):
+                item = old[path]
+                completed[path] = row["sha"]
+            else:
+                pending.append((item, row))
+        skills.append(item)
+    # Rotate past unreadable files. Successful reads without front matter are
+    # also remembered, until the contents of that SKILL.md actually change.
+    after = cursor.get("after", "")
+    if after:
+        pending.sort(key=lambda pair: (pair[0]["path"] <= after, pair[0]["path"]))
+    for item, row in pending[:enrich]:
+        after = item["path"]
+        try:
+            item.update(header(api, repo, row))
+            completed[item["path"]] = row["sha"]
+        except Unavailable:
+            continue
+    if progress is not None:
+        if skills:
+            progress[key] = {"inspected": completed, "after": after}
+        else:
+            progress.pop(key, None)
+    return dict(result, commit=rev, skills=sorted(skills, key=lambda s: s["path"]))
+
+
+def encoded(value):
+    return (json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
+def replace(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
+        file.write(data)
+    Path(file.name).replace(path)
+
+
+def load(folder):
+    path = folder / "catalog.json.gz"
+    manifest = folder / "manifest.json"
+    if not path.exists() and not manifest.exists():
+        return {}
+    raw = path.read_bytes()
+    info = json.loads(manifest.read_bytes())
+    if (info["schema"] != 1 or len(raw) != info["bytes"] or len(raw) > MAX_COMPRESSED
+            or hashlib.sha256(raw).hexdigest() != info["sha256"]):
+        raise ValueError("Previous snapshot is damaged")
+    with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
+        data = stream.read(MAX_RAW + 1)
+    if len(data) > MAX_RAW:
+        raise ValueError("Previous snapshot is too large")
+    catalog = json.loads(data)
+    if (catalog["schema"] != 1 or catalog["generatedAt"] != info["generatedAt"]
+            or sum(len(r["skills"]) for r in catalog["repos"]) != info["count"]):
+        raise ValueError("Unexpected snapshot format")
+    return {r["repo"].lower(): r for r in catalog["repos"]}
+
+
+def publish(folder, repos):
+    rows = [repos[key] for key in sorted(repos)]
+    count = sum(len(r["skills"]) for r in rows)
+    generated = utc()
+    raw = encoded(dict(schema=1, generatedAt=generated, repos=rows))
+    if not 0 < count <= MAX_SKILLS or len(rows) > 25_000 or len(raw) > MAX_RAW:
+        raise ValueError("Unexpected catalog size")
+    compressed = gzip.compress(raw, compresslevel=9, mtime=0)
+    if len(compressed) > MAX_COMPRESSED:
+        raise ValueError("Compressed catalog is too large")
+    meta = dict(schema=1, generatedAt=generated, count=count,
+                sha256=hashlib.sha256(compressed).hexdigest(), bytes=len(compressed))
+    replace(folder / "catalog.json.gz", compressed)
+    replace(folder / "manifest.json", encoded(meta))
+
+
+def discover(api, state):
+    """Commit each cursor together with its queued candidates when saving state."""
+    pending = state["pending"]
+    for _ in TERMS:
+        if len(pending) >= 150:
+            break
+        term = TERMS[state["turn"] % len(TERMS)]
+        try:
+            names, cursor = page(api, term, state["windows"].get(term))
+        except Unavailable:
+            print("Skipped unavailable search page.")
+        else:
+            state["windows"][term] = cursor
+            seen = {name.lower() for name in pending}
+            for name in names:
+                if name.lower() not in seen:
+                    pending.append(name)
+                    seen.add(name.lower())
+        state["turn"] += 1
+
+
+def collect(api, folder, limit, seed_only=False):
+    folder.mkdir(parents=True, exist_ok=True)
+    old = load(folder)
+    repos = old.copy()
+    state_path = folder / "state.json"
+    state = json.loads(state_path.read_bytes()) if state_path.exists() else {
+        "pending": list(SEEDS), "windows": {}, "turn": 0, "refresh": 0}
+    pending = state["pending"]
+    attempts = state.setdefault("attempts", {})
+    progress = state.setdefault("enrichment", {})
+    if seed_only:
+        candidates = list(SEEDS)
+    else:
+        # Recheck a rotating slice even if a project's topics changed. Queue
+        # order survives restarts, search failures and incomplete batches.
+        current = [old[k]["repo"] for k in sorted(old)]
+        size = min(len(current), limit // 5)
+        start = state["refresh"] % max(1, len(current))
+        candidates = (current + current)[start:start + size]
+        state["refresh"] = start + size
+        if len(pending) < limit:
+            try:
+                discover(api, state)
+            except Pause as exc:
+                print(exc)
+                return 1
+        candidates.extend(pending)
+
+    checked = failures = 0
+    seen = set()
+    for repo in candidates:
+        key = repo.lower()
+        if key in seen:
+            continue
+        if len(seen) >= limit:
+            break
+        seen.add(key)
+        try:
+            budget = 10 if key in old or repo in SEEDS else 2
+            if getattr(api, "anonymous", False):
+                budget = min(budget, 2)
+            row = scan(api, repo, old.get(key), 0 if seed_only else budget, progress)
+        except Pause as exc:
+            print(exc)
+            break
+        except (Unavailable, KeyError, TypeError, ValueError):
+            failures += 1
+            if repo in pending and not seed_only:
+                pending.remove(repo)
+                # Do not let deleted, truncated, or oversized repositories
+                # block the discovery queue indefinitely. Existing entries
+                # remain available and are retried by the refresh rotation.
+                tries = attempts.pop(key, 0) + 1
+                if tries < 3:
+                    attempts[key] = tries
+                    pending.append(repo)
+            continue
+        if row["skills"]:
+            repos[key] = row
+        else:
+            repos.pop(key, None)
+        checked += 1
+        attempts.pop(key, None)
+        pending[:] = [name for name in pending if name.lower() != key]
+
+    print(f"Checked {checked} repositories, {failures} unavailable, "
+          f"{len(repos)} indexed, {sum(len(r['skills']) for r in repos.values())} skills.")
+    if not checked or not repos:
+        # A batch containing only failed candidates must still allow the next
+        # run to progress, without replacing a previously published snapshot.
+        if not seed_only and failures:
+            replace(state_path, encoded(state))
+        print("No usable update. Keeping previous snapshot.")
+        return 1
+    if repos != old:
+        publish(folder, repos)
+    replace(state_path, encoded(state))
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data-dir", default=ROOT / "data", type=Path)
+    parser.add_argument("--anonymous", action="store_true", help="Ignore GITHUB_TOKEN")
+    parser.add_argument("--seed-only", action="store_true", help="Only inspect the curated public repositories")
+    parser.add_argument("--limit", type=int, default=80, choices=range(1, 121), metavar="1..120",
+                        help="Maximum number of repositories checked per batch (default: 80)")
+    args = parser.parse_args()
+    try:
+        api = GitHub(None if args.anonymous else os.environ.get("GITHUB_TOKEN"))
+        return collect(api, args.data_dir, args.limit, args.seed_only)
+    except (OSError, EOFError, ValueError, KeyError, TypeError, RecursionError):
+        print("Catalog or local state invalid. Refusing to publish.")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

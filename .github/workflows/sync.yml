@@ -1,0 +1,69 @@
+name: Refresh public research skills
+
+on:
+  schedule:
+    - cron: '17 18 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-research-skills
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check collector offline
+        run: python3 -B -m unittest discover -s tests
+      - name: Update public metadata
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -B collect.py
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: public-index
+          if-no-files-found: error
+          retention-days: 1
+          path: |
+            data/catalog.json.gz
+            data/manifest.json
+            data/state.json
+
+  publish:
+    needs: collect
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: public-index
+          path: data
+      - name: Publish only the three data files
+        run: |
+          set -eu
+          python3 -B - <<'PY'
+          import json
+          from pathlib import Path
+          import collect
+          rows = collect.load(Path('data'))
+          assert rows and sum(len(r['skills']) for r in rows.values()) > 0
+          assert isinstance(json.loads(Path('data/state.json').read_bytes()), dict)
+          PY
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- data/catalog.json.gz data/manifest.json data/state.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Update public skill index"
+            git push origin HEAD:main
+          fi
