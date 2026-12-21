@@ -21,6 +21,8 @@ import time
 from urllib.parse import quote, urlencode
 
 from directories import SOURCES, read_directory
+from license_check import check_repository, evidence_name, summaries_allowed
+from skill_licenses import canonical_license
 from research_scope import select_skills
 
 ROOT = Path(__file__).resolve().parent
@@ -291,15 +293,44 @@ def header(api, repo, row):
 
 
 def identified(record):
-    return record.get("license", "") not in (None, "", "NOASSERTION", "OTHER", "NONE")
+    return bool(canonical_license(record.get("license")) and record.get("licenseStatus", "identified") == "identified")
 
 
 def public_record(record):
-    """Keep only identifying facts when GitHub cannot identify the license."""
-    if identified(record):
+    """Keep the license and facts even if publishing descriptive text is inappropriate."""
+    if summaries_allowed(record):
         return record
     skills = [dict(path=s["path"], name=s["name"], description="") for s in record["skills"]]
-    return dict(record, license="", description="", skills=skills)
+    code = canonical_license(record.get("license")) if identified(record) else ""
+    return dict(record, license=code, description="", skills=skills)
+
+
+def resolve_tree(api, repo, data):
+    if data.get("truncated") is not False or not isinstance(data.get("tree"), list):
+        raise Unavailable("Incomplete tree")
+    files = {}
+    for item in data["tree"]:
+        path = item.get("path")
+        if evidence_name(path) and item.get("type") == "blob":
+            if path in files:
+                raise Unavailable("Duplicate license path")
+            files[path] = item
+
+    def read(path):
+        item = files[path]
+        size, sha = item.get("size"), item.get("sha")
+        if (item.get("mode") not in ("100644", "100755") or type(size) is not int
+                or not 0 < size <= 192 * 1024 or not isinstance(sha, str) or not SHA.fullmatch(sha)):
+            return None
+        blob = api.get(f"repos/{repo}/git/blobs/{sha}", accept="application/vnd.github.raw+json", limit=size)
+        if len(blob) != size or hashlib.sha1(f"blob {size}\0".encode() + blob).hexdigest() != sha:
+            raise Unavailable("License blob verification failed")
+        try:
+            return blob.decode("utf-8-sig") if b"\0" not in blob else None
+        except UnicodeDecodeError:
+            return None
+
+    return check_repository(files, read)
 
 
 def excluded_repositories():
@@ -340,14 +371,7 @@ def scan(api, repo, previous, enrich, progress=None, *, metadata=None, deferred=
                   archived=bool(meta.get("archived")), description=clean(meta.get("description")),
                   topics=[t for t in meta.get("topics", []) if isinstance(t, str)
                           and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,49}", t)][:20],
-                  license=clean(license_info.get("spdx_id"), 64))
-    if not identified(result):
-        result["license"] = ""
-        enrich = 0
-        if progress is not None:
-            progress.pop(repo.lower(), None)
-    if previous and identified(previous) != identified(result):
-        recheck = True
+                  license=canonical_license(license_info.get("spdx_id")))
     saved = (inflight or {}).get(repo.lower(), {})
     if previous and previous["updatedAt"] == pushed and previous["branch"] == branch:
         rev = previous["commit"]
@@ -362,6 +386,21 @@ def scan(api, repo, previous, enrich, progress=None, *, metadata=None, deferred=
         inflight[repo.lower()] = dict(commit=rev, pushed=pushed, branch=branch)
     same = previous and previous["commit"] == rev
     key = repo.lower()
+    # Evidence belongs to an immutable revision. A missing GitHub SPDX field
+    # on the next metadata request must not erase it or resurrect a former ID.
+    if same and previous.get("licenseStatus") and (previous.get("licensePath") or not result["license"]):
+        if result["license"] and previous["license"] != result["license"]:
+            result.update(license="", licenseStatus="review", licensePath=previous["licensePath"])
+        else:
+            result.update({k: previous[k] for k in ("license", "licenseStatus", "licensePath")})
+    if previous and summaries_allowed(previous) != summaries_allowed(result):
+        recheck = True
+    if same and previous.get("licenseStatus") and not result.get("licenseStatus"):
+        result.update(licenseStatus="identified", licensePath="")
+    if not summaries_allowed(result):
+        enrich = 0
+        if progress is not None:
+            progress.pop(key, None)
     cursor = (progress or {}).get(key, {})
     inspected = cursor.get("inspected", {})
     old = {s["path"]: s for s in previous["skills"]} if previous else {}
@@ -399,6 +438,11 @@ def scan(api, repo, previous, enrich, progress=None, *, metadata=None, deferred=
                 pending.append((item, row))
         skills.append(item)
     result["scope"], skills = select_skills(result, skills, recommended)
+    if skills and not result["license"] and "licenseStatus" not in result:
+        try:
+            result.update(resolve_tree(api, repo, data))
+        except Unavailable:
+            pass  # Retry with the bounded background queue, never guess.
     allowed = {s["path"] for s in skills}
     completed = {p: sha for p, sha in completed.items() if p in allowed}
     pending = [(item, row) for item, row in pending if item["path"] in allowed]
@@ -410,7 +454,7 @@ def scan(api, repo, previous, enrich, progress=None, *, metadata=None, deferred=
     cursor = {"inspected": completed, "after": after,
               "todo": {r["path"]: [r["sha"], r["size"]] for _, r in pending}}
     if progress is not None:
-        if skills and identified(result):
+        if skills and summaries_allowed(result):
             progress[key] = cursor
         else:
             progress.pop(key, None)
@@ -574,7 +618,7 @@ def write_status(folder, rows, pending, partial):
     manifest = folder / "manifest.json"
     info = json.loads(manifest.read_bytes())
     stamp = time.time()
-    described = sum(bool(s.get("description")) for r in rows.values() if identified(r) for s in r["skills"])
+    described = sum(bool(s.get("description")) for r in rows.values() if summaries_allowed(r) for s in r["skills"])
     info.update(packages=len(rows), pending=len(pending), described=described, checkedAt=utc(stamp),
                 nextRunAt=next_run(stamp), runStatus="partial" if partial else "ok")
     replace(manifest, encoded(info))
@@ -625,7 +669,7 @@ class Batch:
                     cursor[group] = {p: v for p, v in cursor[group].items() if p in paths}
         self.rows = {key: copy.deepcopy(public_record(row)) for key, row in self.old.items()}
         for key, row in self.rows.items():
-            if not identified(row):
+            if not summaries_allowed(row):
                 self.progress.pop(key, None)
         self.count = sum(len(x["skills"]) for x in self.rows.values())
         self.metadata = {}
@@ -823,7 +867,7 @@ class Batch:
             if self.api.remaining <= floor:
                 return
             row = self.rows[key]
-            if not identified(row):
+            if not summaries_allowed(row):
                 continue
             cursor = self.progress.get(key, {})
             if not cursor.get("todo") and ("todo" in cursor or all(
@@ -840,6 +884,34 @@ class Batch:
             self.read_headers(floor)
             self.state["enrichAfter"] = key
 
+    def review_licenses(self, floor):
+        # Migrate legacy rows with no SPDX id, including dormant repositories.
+        # At most one tree plus three blobs per revision. A failed read is retried
+        # on a later rotation. Never cache transient failures as missing licenses.
+        keys = sorted((key for key, row in self.rows.items()
+                       if not identified(row) and not row.get("licenseStatus")),
+                      key=lambda k: (-self.rows[k]["stars"], k))
+        last = self.state.get("licenseAfter")
+        if last in keys:
+            pos = keys.index(last) + 1
+            keys = keys[pos:] + keys[:pos]
+        for key in keys:
+            if self.api.remaining - floor < 4:
+                break
+            row = self.rows[key]
+            repo, rev = row["repo"], row["commit"]
+            if not REPO.fullmatch(repo) or not SHA.fullmatch(rev):
+                continue
+            try:
+                tree = self.api.get(f"repos/{repo}/git/trees/{rev}")
+                evidence = resolve_tree(self.api, repo, tree)
+            except Unavailable:
+                self.state["licenseAfter"] = key
+                continue
+            self.rows[key] = public_record({**row, **evidence})
+            self.checked += 1
+            self.checkpoint()
+
     def hourly(self):
         api = self.api
         start = api.remaining
@@ -847,6 +919,8 @@ class Batch:
             raise Pause("No requests available above the reserve")
         refresh = start * 15 // 100
         fill = start * 25 // 100
+        if start >= 40:
+            self.review_licenses(start - start // 10)
         self.discover_new(refresh + fill)
         after_new = api.remaining
         self.enrich(max(refresh, after_new - fill))
