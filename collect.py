@@ -290,6 +290,29 @@ def header(api, repo, row):
     return {}
 
 
+def identified(record):
+    return record.get("license", "") not in (None, "", "NOASSERTION", "OTHER", "NONE")
+
+
+def public_record(record):
+    """Keep only identifying facts when GitHub cannot identify the license."""
+    if identified(record):
+        return record
+    skills = [dict(path=s["path"], name=s["name"], description="") for s in record["skills"]]
+    return dict(record, license="", description="", skills=skills)
+
+
+def excluded_repositories():
+    names = set()
+    for line in (ROOT / "excluded-repositories.txt").read_text("utf-8").splitlines():
+        repo = line.partition("#")[0].strip()
+        if repo:
+            if not REPO.fullmatch(repo):
+                raise ValueError("Expected owner/repo in excluded-repositories.txt")
+            names.add(repo.casefold())
+    return names
+
+
 def scan(api, repo, previous, enrich, progress=None, *, metadata=None, deferred=None, inflight=None,
          recommended=(), recheck=False):
     if not REPO.fullmatch(repo):
@@ -318,8 +341,13 @@ def scan(api, repo, previous, enrich, progress=None, *, metadata=None, deferred=
                   topics=[t for t in meta.get("topics", []) if isinstance(t, str)
                           and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,49}", t)][:20],
                   license=clean(license_info.get("spdx_id"), 64))
-    if result["license"] in ("NOASSERTION", "OTHER"):
+    if not identified(result):
         result["license"] = ""
+        enrich = 0
+        if progress is not None:
+            progress.pop(repo.lower(), None)
+    if previous and identified(previous) != identified(result):
+        recheck = True
     saved = (inflight or {}).get(repo.lower(), {})
     if previous and previous["updatedAt"] == pushed and previous["branch"] == branch:
         rev = previous["commit"]
@@ -341,7 +369,7 @@ def scan(api, repo, previous, enrich, progress=None, *, metadata=None, deferred=
             not enrich or "todo" in cursor or all(s["description"] or p in inspected for p, s in old.items())):
         if enrich and cursor.get("todo"):
             queue_saved(api, repo, cursor, old, enrich, deferred)
-        return {**previous, **result}
+        return public_record({**previous, **result})
     data = api.get(f"repos/{repo}/git/trees/{rev}?recursive=1", limit=9 * MIB)
     if data.get("truncated") is not False or not isinstance(data.get("tree"), list):
         raise Unavailable("Incomplete tree")
@@ -382,13 +410,13 @@ def scan(api, repo, previous, enrich, progress=None, *, metadata=None, deferred=
     cursor = {"inspected": completed, "after": after,
               "todo": {r["path"]: [r["sha"], r["size"]] for _, r in pending}}
     if progress is not None:
-        if skills:
+        if skills and identified(result):
             progress[key] = cursor
         else:
             progress.pop(key, None)
     if pending and enrich:
         schedule_headers(api, repo, cursor, pending, enrich, deferred)
-    return dict(result, commit=rev, skills=sorted(skills, key=lambda s: s["path"]))
+    return public_record(dict(result, commit=rev, skills=sorted(skills, key=lambda s: s["path"])))
 
 
 def queue_saved(api, repo, cursor, items, enrich, deferred):
@@ -452,7 +480,8 @@ def load(folder):
 
 
 def publish(folder, repos):
-    rows = [repos[key] for key in sorted(repos)]
+    excluded = excluded_repositories()
+    rows = [public_record(repos[key]) for key in sorted(repos) if repos[key]["repo"].casefold() not in excluded]
     count = sum(len(r["skills"]) for r in rows)
     generated = utc()
     raw = encoded(dict(schema=1, generatedAt=generated, repos=rows))
@@ -545,7 +574,7 @@ def write_status(folder, rows, pending, partial):
     manifest = folder / "manifest.json"
     info = json.loads(manifest.read_bytes())
     stamp = time.time()
-    described = sum(bool(s.get("description")) for r in rows.values() for s in r["skills"])
+    described = sum(bool(s.get("description")) for r in rows.values() if identified(r) for s in r["skills"])
     info.update(packages=len(rows), pending=len(pending), described=described, checkedAt=utc(stamp),
                 nextRunAt=next_run(stamp), runStatus="partial" if partial else "ok")
     replace(manifest, encoded(info))
@@ -571,6 +600,13 @@ class Batch:
         self.recheck = self.state.setdefault("recheck", {})
         # Upgrade pre-filter catalogs even if a repository never changes again.
         self.migrated = False
+        self.excluded = excluded_repositories()
+        self.pending[:] = [name for name in self.pending if name.casefold() not in self.excluded]
+        for key in self.excluded:
+            if self.old.pop(key, None) is not None:
+                self.migrated = True
+            for mapping in (self.progress, self.inflight, self.recommended, self.attempts, self.empty, self.recheck):
+                mapping.pop(key, None)
         for key, row in list(self.old.items()):
             if "scope" in row:
                 continue
@@ -587,7 +623,10 @@ class Batch:
             for group in ("todo", "inspected"):
                 if group in cursor:
                     cursor[group] = {p: v for p, v in cursor[group].items() if p in paths}
-        self.rows = copy.deepcopy(self.old)
+        self.rows = {key: copy.deepcopy(public_record(row)) for key, row in self.old.items()}
+        for key, row in self.rows.items():
+            if not identified(row):
+                self.progress.pop(key, None)
         self.count = sum(len(x["skills"]) for x in self.rows.values())
         self.metadata = {}
         self.headers = deque()
@@ -600,6 +639,7 @@ class Batch:
     def save(self, *, partial):
         if not self.rows:
             return
+        self.pending[:] = [name for name in self.pending if name.casefold() not in self.excluded]
         if self.migrated or self.rows != self.old:
             publish(self.folder, self.rows)
         write_status(self.folder, self.rows, self.pending, partial)
@@ -641,6 +681,10 @@ class Batch:
 
     def inspect(self, repo, *, headers=0, manual=False):
         key = repo.lower()
+        if key in self.excluded:
+            if repo in self.pending:
+                self.pending.remove(repo)
+            return
         previous = self.rows.get(key)
         previous_cursor = self.progress.get(key)
         queued = deque()
@@ -779,6 +823,8 @@ class Batch:
             if self.api.remaining <= floor:
                 return
             row = self.rows[key]
+            if not identified(row):
+                continue
             cursor = self.progress.get(key, {})
             if not cursor.get("todo") and ("todo" in cursor or all(
                     s["description"] or s["path"] in cursor.get("inspected", {}) for s in row["skills"])):
